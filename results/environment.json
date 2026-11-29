@@ -1,0 +1,16 @@
+{
+  "python": "3.14.7",
+  "system": "Windows",
+  "architecture": "AMD64",
+  "packages": {
+    "numpy": "2.5.3",
+    "pandas": "3.0.6",
+    "matplotlib": "3.11.2",
+    "scikit-learn": "1.9.1",
+    "opencv-python": "5.0.0.93",
+    "scikit-image": "0.26.0",
+    "tensorflow": "2.22.0rc0",
+    "keras-nightly": "3.16.0.dev2026100804",
+    "scipy": "1.18.1"
+  }
+}

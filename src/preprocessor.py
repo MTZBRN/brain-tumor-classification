@@ -1,105 +1,98 @@
-import os
-import glob
+"""Extract 15 features from MRI slices and their supplied segmentation masks."""
+from pathlib import Path
+
 import cv2
 import numpy as np
 import pandas as pd
-from skimage.feature import graycomatrix, graycoprops
+from skimage.feature import graycoprops
+
+if __package__:
+    from .evaluate import ROOT, RESULTS, plt, save_figure, write_json
+else:
+    from evaluate import ROOT, RESULTS, plt, save_figure, write_json
+
+DATA = ROOT / "data" / "raw" / "agyikepek_3_osztaly"
+FEATURES = ROOT / "data" / "processed" / "features.csv"
+
+
+def read_pair(img_path, mask_path):
+    if not Path(mask_path).is_file():
+        raise ValueError("missing mask")
+    image = cv2.imread(str(img_path), cv2.IMREAD_GRAYSCALE)
+    mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+    if image is None or mask is None:
+        raise ValueError("unreadable image or mask")
+    if image.shape != mask.shape:
+        raise ValueError("image and mask dimensions differ")
+    region = mask > (0 if mask.max() <= 1 else 127)
+    if not region.any():
+        raise ValueError("empty mask")
+    return image, region
+
+
+def features(image, region, filename):
+    try:
+        _, suffix = Path(filename).stem.rsplit("_", 1)
+        label = int(suffix)
+    except ValueError as exc:
+        raise ValueError("missing numeric class suffix") from exc
+    binary = region.astype("uint8")
+    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    hu = cv2.HuMoments(cv2.moments(binary, binaryImage=True)).ravel()
+    pixels = image[region]
+    valid = region[:, :-1] & region[:, 1:]
+    if not valid.any():
+        raise ValueError("no horizontal within-mask pair for GLCM")
+    left = image[:, :-1][valid].astype(np.int32)
+    right = image[:, 1:][valid]
+    counts = np.bincount(left * 256 + right, minlength=256**2).reshape(256, 256)
+    glcm = (counts + counts.T)[:, :, None, None]
+    texture = {key: graycoprops(glcm, key)[0, 0]
+               for key in ("contrast", "homogeneity", "energy", "correlation")}
+    return dict(filename=filename, label=label, area=pixels.size,
+                perimeter=sum(cv2.arcLength(c, True) for c in contours),
+                mean_intensity=pixels.mean(), std_intensity=pixels.std(),
+                **{f"hu_{i}": value for i, value in enumerate(hu, 1)}, **texture)
+
 
 def extract_features(img_path, mask_path):
-    img = cv2.imread(img_path, cv2.IMREAD_GRAYSCALE)
-    mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
-    
-
-    if mask is None or img is None:
+    try:
+        return features(*read_pair(img_path, mask_path), Path(img_path).name)
+    except (ValueError, cv2.error):
         return None
 
-    #Maszk binarizálás (biztos ami biztos)
-    _, mask = cv2.threshold(mask, 127, 255, cv2.THRESH_BINARY)
 
-    # Fájlnév és címke kinyerése
-    filename = os.path.basename(img_path)
-    label = filename.split('_')[-1].split('.')[0]
-    
-    # Csak a tumor pixeleinek kigyűjtése
-    tumor_pixels = img[mask > 0]
-    if len(tumor_pixels) == 0:
-        return None # Ha a maszk teljesen fekete (nincs tumor)
+def process(data=DATA, output=FEATURES, folder=RESULTS / "traditional"):
+    rows, skipped, examples = [], [], {}
+    for path in sorted((data / "kepek").iterdir()):
+        if not path.is_file():
+            continue
+        mask = data / "maskkep" / (path.stem + ".png")
+        if not mask.is_file():
+            mask = mask.with_suffix(".jpg")
+        try:
+            image, region = read_pair(path, mask)
+            row = features(image, region, path.name)
+        except (ValueError, cv2.error) as exc:
+            skipped.append({"filename": path.name, "reason": str(exc)})
+            continue
+        rows.append(row)
+        examples.setdefault(row["label"], (image, region, path.name))
+    write_json(folder / "preprocessing.json", {"processed": len(rows), "skipped": skipped})
+    print(f"Processed {len(rows)} images. Skipped {len(skipped)}. See {folder / 'preprocessing.json'}")
+    if len(examples) != 3:
+        raise ValueError("Expected three usable numeric classes. Inspect the preprocessing report.")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(output, index=False)
+    fig, axes = plt.subplots(3, 3, figsize=(9, 9))
+    for axes_row, (label, (image, region, name)) in zip(axes, sorted(examples.items())):
+        for ax, array, title in zip(axes_row, (image, region * 255, image * region),
+                                    (f"Class {label} · {name}", "Supplied mask", "Tumor pixels")):
+            ax.imshow(array, cmap="gray", vmin=0, vmax=255)
+            ax.set_title(title)
+            ax.axis("off")
+    save_figure(fig, folder / "preprocessing_examples.png")
 
-    # 1. ALAK JELLEMZŐK (Shape features)
-    area = np.sum(mask > 0)
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    perimeter = cv2.arcLength(contours[0], True) if len(contours) > 0 else 0
-    moments = cv2.moments(mask)
-    hu_moments = cv2.HuMoments(moments).flatten()
-
-    # 2. INTENZITÁS JELLEMZŐK (Intensity features)
-    mean_intensity = np.mean(tumor_pixels)
-    std_intensity = np.std(tumor_pixels)
-    
-    # 3. TEXTÚRA JELLEMZŐK (GLCM)
-    # Hogy a fekete háttér ne zavarjon, körbevágjuk a képet a tumor méretére (Bounding Box)
-    x, y, w, h = cv2.boundingRect(mask)
-    tumor_roi = img[y:y+h, x:x+w]
-    
-    # Szürkeárnyalati együttelőfordulási mátrix kiszámítása
-    glcm = graycomatrix(tumor_roi, distances=[1], angles=[0], levels=256, symmetric=True, normed=True)
-    
-    contrast = graycoprops(glcm, 'contrast')[0, 0]
-    homogeneity = graycoprops(glcm, 'homogeneity')[0, 0]
-    energy = graycoprops(glcm, 'energy')[0, 0]
-    correlation = graycoprops(glcm, 'correlation')[0, 0]
-    
-    return {
-        'filename': filename,
-        'label': int(label),
-        'area': area,
-        'perimeter': perimeter,
-        'hu_1': hu_moments[0],
-        'hu_2': hu_moments[1],
-        'hu_3': hu_moments[2],
-        'hu_4': hu_moments[3],
-        'hu_5': hu_moments[4],
-        'hu_6': hu_moments[5],
-        'hu_7': hu_moments[6],
-        'mean_intensity': mean_intensity,
-        'std_intensity': std_intensity,
-        'contrast': contrast,
-        'homogeneity': homogeneity,
-        'energy': energy,
-        'correlation': correlation
-    }
 
 if __name__ == "__main__":
-    
-    images_dir = r"data\raw\agyikepek_3_osztaly\kepek"
-    masks_dir = r"data\raw\agyikepek_3_osztaly\maskkep"
-    output_csv = r"data\processed\features.csv"
-    
-    image_paths = sorted(glob.glob(os.path.join(images_dir, "*.*")))
-    print(f"Feldolgozás megkezdése: {len(image_paths)} kép...")
-    
-    features_list = []
-    
-    for i, img_path in enumerate(image_paths):
-        filename = os.path.basename(img_path)
-        mask_name_no_ext = os.path.splitext(filename)[0]
-        
-        # Maszk útvonal
-        mask_path = os.path.join(masks_dir, mask_name_no_ext + ".png")
-        if not os.path.exists(mask_path):
-            mask_path = os.path.join(masks_dir, mask_name_no_ext + ".jpg")
-            
-        if os.path.exists(mask_path):
-            feats = extract_features(img_path, mask_path)
-            if feats is not None:
-                features_list.append(feats)
-                
-        # 500 képenként írjuk ki, hol tartunk
-        if (i + 1) % 500 == 0:
-            print(f"Feldolgozva: {i + 1} / {len(image_paths)}")
-            
-    # Pandas DataFrame létrehozása és mentése CSV fájlba
-    df = pd.DataFrame(features_list)
-    df.to_csv(output_csv, index=False)
-    print(f"\nSikeresen kinyertünk jellemzőket {len(df)} képről.")
-    print(f"Az eredmény elmentve ide: {output_csv}")
+    process()

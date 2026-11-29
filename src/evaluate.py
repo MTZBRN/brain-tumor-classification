@@ -1,38 +1,90 @@
-import tensorflow as tf
-import numpy as np
-import seaborn as sns
+"""Metrics and presentation figures for held-out predictions."""
+import json
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from sklearn.metrics import confusion_matrix
+import numpy as np
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, ConfusionMatrixDisplay
 
-print("Mentett modell betöltése...")
-# Betöltjük a korábban betanított "okos" modellt
-model = tf.keras.models.load_model('brain_tumor_cnn_model.keras')
+if __package__:
+    from .data_loader import SEED, dataset, held_out, inventory
+else:
+    from data_loader import SEED, dataset, held_out, inventory
 
-# Teszt adatok betöltése SZIGORÚAN shuffle=False beállítással!
-test_dir = r"data\raw\agyikepek_4_osztaly\Testing"
-test_dataset = tf.keras.utils.image_dataset_from_directory(
-    test_dir,
-    image_size=(128, 128),
-    batch_size=32,
-    shuffle=False  # <-- EZ OLDJA MEG A PROBLÉMÁT
-)
-class_names = test_dataset.class_names
+ROOT = Path(__file__).resolve().parents[1]
+RESULTS = ROOT / "results"
+FOUR_CLASS = ROOT / "data" / "raw" / "agyikepek_4_osztaly"
 
-# Kigyűjtjük a címkéket és a tippeket biztonságosan, egyszerre
-y_true = []
-y_pred = []
 
-print("Predikciók generálása a teszt adatokon (ez eltarthat pár másodpercig)...")
-for images, labels in test_dataset:
-    preds = model.predict(images, verbose=0)
-    y_true.extend(labels.numpy())
-    y_pred.extend(np.argmax(preds, axis=1))
 
-# A VALÓDI mátrix kirajzolása
-cm = confusion_matrix(y_true, y_pred)
-plt.figure(figsize=(8, 6))
-sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', xticklabels=class_names, yticklabels=class_names)
-plt.title('Tévesztési Mátrix (Javított - 95% Pontosság)')
-plt.ylabel('Valós osztály')
-plt.xlabel('Gép tippje')
-plt.show()
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def save_figure(fig, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+def metrics(truth, predicted, labels, names):
+    if len(labels) != len(names) or len(set(names)) != len(names) or len(set(labels)) != len(labels):
+        raise ValueError("Class order must have one distinct name per label")
+    if not len(truth) or len(truth) != len(predicted):
+        raise ValueError("Expected one prediction per test image")
+    if (set(truth) | set(predicted)) - set(labels):
+        raise ValueError("Unexpected label outside the declared class order")
+    report = classification_report(truth, predicted, labels=labels, target_names=names,
+                                   output_dict=True, zero_division=0)
+    summary = {"accuracy": accuracy_score(truth, predicted)}
+    for avg in ("macro", "weighted"):
+        for key in ("precision", "recall", "f1-score"):
+            summary[f"{avg}_{key}"] = report[f"{avg} avg"][key]
+    return dict(summary, class_order=names, classification_report=report,
+                confusion_matrix=confusion_matrix(truth, predicted, labels=labels).tolist())
+
+
+def plot_matrix(result, title, path):
+    display = ConfusionMatrixDisplay(np.array(result["confusion_matrix"]), display_labels=result["class_order"])
+    display.plot(cmap="Blues", colorbar=False, values_format="d")
+    display.ax_.set_title(title)
+    save_figure(display.figure_, path)
+
+
+def evaluate_cnn(model, names, folder):
+    if model.output_shape[-1] != len(names):
+        raise ValueError("Model outputs disagree with saved class order")
+    hashes = set(json.loads((folder / "training_hashes.json").read_text(encoding="utf-8")))
+    records, audit = held_out(inventory(FOUR_CLASS / "Testing", names), hashes)
+    if len({r[1] for r in records}) != len(names):
+        raise ValueError("Insufficient held-out class coverage after duplicate exclusion")
+    truth, predicted, examples = [], [], {}
+    for images, labels in dataset(records):
+        logits = model(images, training=False)
+        guesses = np.argmax(logits, axis=1)
+        truth.extend(labels.numpy())
+        predicted.extend(guesses)
+        for i, label in enumerate(labels.numpy()):
+            if label not in examples:
+                examples[label] = (images[i].numpy().astype("uint8"), guesses[i])
+    result = metrics(truth, predicted, list(range(len(names))), names)
+    result["test_files"] = audit
+    write_json(folder / "metrics.json", result)
+    plot_matrix(result, "Four-class CNN · held-out test images", folder / "confusion.png")
+    fig, axes = plt.subplots(1, len(examples), figsize=(3 * len(examples), 3), squeeze=False)
+    for ax, (label, (image, guess)) in zip(axes.flat, sorted(examples.items())):
+        ax.imshow(image)
+        ax.set_title(f"Actual: {names[label]}\nPredicted: {names[guess]}")
+        ax.axis("off")
+    save_figure(fig, folder / "sample_predictions.png")
+
+
+if __name__ == "__main__":
+    import tensorflow as tf
+    folder = RESULTS / "cnn"
+    names = json.loads((folder / "class_order.json").read_text(encoding="utf-8"))
+    evaluate_cnn(tf.keras.models.load_model(folder / "model.keras"), names, folder)
