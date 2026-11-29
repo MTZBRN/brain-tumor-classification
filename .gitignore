@@ -1,13 +1,17 @@
-# Virtuális környezet
 venv/
+.venv/
 env/
-
-# Adatbázisok, képek (Ezt semmiképp ne töröld ki!)
 data/
-
-# Python cache fájlok
+*.keras
+*.h5
+*.joblib
 __pycache__/
-*.pyc
-
-# Jupyter notebook cache
+*.py[cod]
 .ipynb_checkpoints/
+.pytest_cache/
+*.tmp
+*.log
+results/cnn/training_hashes.json
+# Image-bearing classroom figures are regenerated from the locally supplied datasets.
+results/cnn/sample_predictions.png
+results/traditional/preprocessing_examples.png
